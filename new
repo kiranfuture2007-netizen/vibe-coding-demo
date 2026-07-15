@@ -1,0 +1,645 @@
+# =============================================================================
+# AI-Based Distributed Solar Energy Aggregation & Smart Grid Intelligence
+# Google Colab Notebook (paste each "# %%" block into its own Colab cell)
+# =============================================================================
+
+# %%
+# ------------------------------------------------------------------
+# CELL 1 - Install & Import Libraries
+# ------------------------------------------------------------------
+!pip install -q scikit-learn xgboost tensorflow joblib streamlit pyngrok requests
+
+import sqlite3
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+import joblib
+import requests
+import warnings
+from datetime import datetime, timedelta
+
+from sklearn.ensemble import RandomForestRegressor, IsolationForest
+from sklearn.cluster import KMeans
+from sklearn.preprocessing import MinMaxScaler
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import mean_absolute_error, mean_squared_error
+
+from xgboost import XGBRegressor
+
+warnings.filterwarnings("ignore")
+np.random.seed(42)
+
+DB_PATH = "grid_data.db"
+TABLE_NAME = "solar_data"
+
+print("Libraries loaded.")
+
+
+# %%
+# ------------------------------------------------------------------
+# CELL 2 - Database Connection + Synthetic Data Generator
+# ------------------------------------------------------------------
+# If you already have a grid_data.db populated by your ESP32 receiver,
+# this cell will just connect to it. If the table is missing or empty,
+# it generates realistic synthetic data so the rest of the pipeline
+# is fully testable inside Colab without hardware.
+
+def get_connection(db_path=DB_PATH):
+    return sqlite3.connect(db_path)
+
+
+def create_table_if_missing(conn):
+    conn.execute(f"""
+        CREATE TABLE IF NOT EXISTS {TABLE_NAME} (
+            Timestamp TEXT,
+            Solar_Voltage REAL,
+            Solar_Current REAL,
+            Solar_Power REAL,
+            Home_Consumption REAL,
+            Export_Power REAL,
+            Factory_Demand REAL,
+            Weather_Temperature REAL,
+            Weather_Cloud REAL,
+            Weather_Humidity REAL,
+            Transformer_Load REAL,
+            Battery_Level REAL,
+            Grid_Availability INTEGER
+        )
+    """)
+    conn.commit()
+
+
+def generate_synthetic_data(conn, days=10, interval_minutes=5):
+    """Generates a realistic synthetic time series that mimics a solar
+    site + factory load + transformer, so every AI module can be tested."""
+    rows = []
+    start = datetime.now() - timedelta(days=days)
+    steps = int(days * 24 * 60 / interval_minutes)
+
+    for i in range(steps):
+        ts = start + timedelta(minutes=i * interval_minutes)
+        hour = ts.hour + ts.minute / 60
+
+        # Solar irradiance-like bell curve between 6am - 6pm
+        daylight = max(0, np.sin((hour - 6) / 12 * np.pi)) if 6 <= hour <= 18 else 0
+        cloud = np.clip(np.random.normal(30, 20), 0, 100)
+        cloud_factor = 1 - (cloud / 100) * 0.6
+
+        solar_power = max(0, daylight * cloud_factor * 5000 + np.random.normal(0, 50))
+        solar_voltage = 0 if solar_power == 0 else np.clip(np.random.normal(48, 2), 30, 60)
+        solar_current = 0 if solar_voltage == 0 else solar_power / solar_voltage
+
+        home_consumption = np.clip(np.random.normal(800, 150), 100, 2000)
+        export_power = max(0, solar_power - home_consumption)
+
+        factory_base = 3000 + 1000 * np.sin((hour - 9) / 10 * np.pi) if 8 <= hour <= 20 else 1000
+        factory_demand = max(200, factory_base + np.random.normal(0, 200))
+
+        temperature = np.clip(np.random.normal(30, 4), 15, 45)
+        humidity = np.clip(np.random.normal(60, 15), 10, 100)
+
+        transformer_load = np.clip(
+            (home_consumption + factory_demand) / 8000 * 100 + np.random.normal(0, 5), 0, 120
+        )
+        battery_level = np.clip(np.random.normal(60, 20), 0, 100)
+        grid_availability = 1 if np.random.rand() > 0.03 else 0
+
+        # Occasionally inject faults for the fault-detection module to catch
+        if np.random.rand() < 0.01:
+            solar_voltage = -5  # negative voltage fault
+        if np.random.rand() < 0.01:
+            solar_current = 0  # sensor stuck fault
+
+        rows.append((
+            ts.strftime("%Y-%m-%d %H:%M:%S"), solar_voltage, solar_current, solar_power,
+            home_consumption, export_power, factory_demand, temperature, cloud, humidity,
+            transformer_load, battery_level, grid_availability
+        ))
+
+    conn.executemany(f"""
+        INSERT INTO {TABLE_NAME} VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+    """, rows)
+    conn.commit()
+    print(f"Inserted {len(rows)} synthetic rows into {TABLE_NAME}.")
+
+
+conn = get_connection()
+create_table_if_missing(conn)
+
+existing_count = pd.read_sql(f"SELECT COUNT(*) as c FROM {TABLE_NAME}", conn).iloc[0]["c"]
+if existing_count < 100:
+    generate_synthetic_data(conn)
+else:
+    print(f"Found {existing_count} existing rows — using real data from ESP32 receiver.")
+
+df_raw = pd.read_sql(f"SELECT * FROM {TABLE_NAME}", conn)
+print(df_raw.shape)
+df_raw.head()
+
+
+# %%
+# ------------------------------------------------------------------
+# MODULE 1 - Data Cleaning
+# ------------------------------------------------------------------
+def clean_data(df):
+    df = df.copy()
+    df["Timestamp"] = pd.to_datetime(df["Timestamp"])
+
+    # Drop duplicates
+    df = df.drop_duplicates(subset=["Timestamp"])
+
+    # Drop rows with missing critical values
+    critical_cols = ["Solar_Voltage", "Solar_Current", "Solar_Power",
+                      "Home_Consumption", "Factory_Demand", "Transformer_Load"]
+    df = df.dropna(subset=critical_cols)
+
+    # Remove invalid sensor values
+    df = df[df["Solar_Voltage"] >= 0]
+    df = df[df["Solar_Current"] >= 0]
+    df = df[df["Solar_Power"] >= 0]
+
+    # Impossible power check: P should roughly equal V * I (allow tolerance)
+    calc_power = df["Solar_Voltage"] * df["Solar_Current"]
+    df = df[(df["Solar_Power"] <= calc_power * 1.5 + 50) | (df["Solar_Power"] < 10)]
+
+    # Clip transformer load to a sane physical range
+    df["Transformer_Load"] = df["Transformer_Load"].clip(0, 150)
+
+    df = df.sort_values("Timestamp").reset_index(drop=True)
+    return df
+
+
+df = clean_data(df_raw)
+print(f"Cleaned data: {df.shape[0]} rows (removed {df_raw.shape[0] - df.shape[0]})")
+
+
+# %%
+# ------------------------------------------------------------------
+# MODULE 2 - Feature Engineering
+# ------------------------------------------------------------------
+def engineer_features(df):
+    df = df.copy()
+    eps = 1e-6
+
+    df["Solar_Efficiency"] = df["Solar_Power"] / (df["Solar_Voltage"] * df["Solar_Current"] + eps)
+    df["Export_Percentage"] = df["Export_Power"] / (df["Solar_Power"] + eps) * 100
+    df["Consumption_Ratio"] = df["Home_Consumption"] / (df["Solar_Power"] + eps)
+    df["Demand_Ratio"] = df["Factory_Demand"] / (df["Solar_Power"] + eps)
+    df["Grid_Dependency"] = np.where(df["Grid_Availability"] == 1,
+                                      (df["Factory_Demand"] + df["Home_Consumption"] - df["Solar_Power"]).clip(lower=0),
+                                      0)
+    # ~0.82 kg CO2 saved per kWh of solar used instead of grid (typical grid emission factor, adjust as needed)
+    df["Carbon_Saved_kg"] = (df["Solar_Power"] - df["Export_Power"]).clip(lower=0) / 1000 * 0.82
+    df["Power_Loss"] = (df["Solar_Voltage"] * df["Solar_Current"] - df["Solar_Power"]).clip(lower=0)
+    df["Renewable_Utilization"] = (df["Solar_Power"] - df["Export_Power"]) / (df["Solar_Power"] + eps) * 100
+    df["Energy_Efficiency"] = (df["Home_Consumption"]) / (df["Solar_Power"] + eps)
+
+    df["Hour"] = df["Timestamp"].dt.hour
+    df["DayOfWeek"] = df["Timestamp"].dt.dayofweek
+    return df
+
+
+df_feat = engineer_features(df)
+df_feat[["Timestamp", "Solar_Efficiency", "Export_Percentage", "Grid_Dependency", "Carbon_Saved_kg"]].tail()
+
+
+# %%
+# ------------------------------------------------------------------
+# MODULE 3 - Solar Generation Prediction (Random Forest)
+# ------------------------------------------------------------------
+def build_solar_predictor(df):
+    feature_cols = ["Solar_Voltage", "Solar_Current", "Weather_Temperature",
+                     "Weather_Cloud", "Weather_Humidity", "Hour", "DayOfWeek"]
+
+    # target = solar power N steps ahead (assuming 5-min intervals -> 6 steps = 30 min)
+    horizon_steps = {"30min": 6, "1h": 12, "2h": 24}
+    models = {}
+
+    for label, steps in horizon_steps.items():
+        data = df.copy()
+        data["target"] = data["Solar_Power"].shift(-steps)
+        data = data.dropna(subset=feature_cols + ["target"])
+
+        X = data[feature_cols]
+        y = data["target"]
+        if len(X) < 20:
+            continue
+
+        X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, shuffle=False)
+        model = RandomForestRegressor(n_estimators=200, max_depth=10, random_state=42)
+        model.fit(X_train, y_train)
+        preds = model.predict(X_test)
+        mae = mean_absolute_error(y_test, preds)
+        print(f"[Solar Prediction - {label}] MAE: {mae:.2f} W")
+
+        models[label] = model
+
+    return models, feature_cols
+
+
+solar_models, solar_feature_cols = build_solar_predictor(df_feat)
+
+
+def predict_solar(df, models, feature_cols):
+    latest = df[feature_cols].iloc[[-1]]
+    return {label: float(model.predict(latest)[0]) for label, model in models.items()}
+
+
+solar_predictions = predict_solar(df_feat, solar_models, solar_feature_cols)
+print("Predicted solar generation:", solar_predictions)
+
+
+# %%
+# ------------------------------------------------------------------
+# MODULE 4 - Factory Demand Prediction (XGBoost)
+# ------------------------------------------------------------------
+def build_demand_predictor(df, steps_ahead=12):
+    feature_cols = ["Factory_Demand", "Hour", "DayOfWeek", "Weather_Temperature"]
+    data = df.copy()
+    data["target"] = data["Factory_Demand"].shift(-steps_ahead)
+    data = data.dropna(subset=feature_cols + ["target"])
+
+    X = data[feature_cols]
+    y = data["target"]
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, shuffle=False)
+
+    model = XGBRegressor(n_estimators=300, max_depth=5, learning_rate=0.05, random_state=42)
+    model.fit(X_train, y_train)
+    preds = model.predict(X_test)
+    mae = mean_absolute_error(y_test, preds)
+    print(f"[Demand Prediction] MAE: {mae:.2f} W")
+
+    return model, feature_cols
+
+
+demand_model, demand_feature_cols = build_demand_predictor(df_feat)
+
+
+def predict_demand(df, model, feature_cols):
+    latest = df[feature_cols].iloc[[-1]]
+    return float(model.predict(latest)[0])
+
+
+predicted_demand = predict_demand(df_feat, demand_model, demand_feature_cols)
+print("Predicted future factory demand (W):", round(predicted_demand, 2))
+
+
+# %%
+# ------------------------------------------------------------------
+# MODULE 5 - Weather Analysis (OpenWeather API)
+# ------------------------------------------------------------------
+# Get a free API key from https://openweathermap.org/api and paste it below.
+OPENWEATHER_API_KEY = "YOUR_API_KEY_HERE"
+CITY = "Chennai"
+
+
+def fetch_weather(city=CITY, api_key=OPENWEATHER_API_KEY):
+    if api_key == "YOUR_API_KEY_HERE":
+        print("No OpenWeather API key set — skipping live weather fetch (using DB weather columns instead).")
+        return None
+    try:
+        url = f"https://api.openweathermap.org/data/2.5/weather?q={city}&appid={api_key}&units=metric"
+        resp = requests.get(url, timeout=10)
+        data = resp.json()
+        return {
+            "temperature": data["main"]["temp"],
+            "humidity": data["main"]["humidity"],
+            "cloud": data["clouds"]["all"],
+            "sunrise": datetime.fromtimestamp(data["sys"]["sunrise"]),
+            "sunset": datetime.fromtimestamp(data["sys"]["sunset"]),
+            "rain": "rain" in data,
+            "wind": data["wind"]["speed"],
+        }
+    except Exception as e:
+        print("Weather API call failed:", e)
+        return None
+
+
+def weather_solar_adjustment(weather):
+    """Rule 5 & 6: adjust future solar prediction based on cloud/rain."""
+    if weather is None:
+        return 1.0  # no adjustment
+    factor = 1.0
+    if weather["cloud"] > 80:
+        factor *= 0.5   # Rule 5: heavy cloud cuts expected solar sharply
+    elif weather["cloud"] > 50:
+        factor *= 0.75
+    if weather["rain"]:
+        factor *= 0.4   # Rule 6: rain decreases solar prediction further
+    return factor
+
+
+live_weather = fetch_weather()
+solar_adjustment_factor = weather_solar_adjustment(live_weather)
+print("Solar adjustment factor from weather:", solar_adjustment_factor)
+
+
+# %%
+# ------------------------------------------------------------------
+# MODULE 6 - Energy Availability
+# ------------------------------------------------------------------
+def compute_available_solar(row):
+    return max(0, row["Solar_Power"] - row["Home_Consumption"])
+
+
+latest_row = df_feat.iloc[-1]
+available_solar = compute_available_solar(latest_row)
+print("Available solar for factory/export (W):", round(available_solar, 2))
+
+
+# %%
+# ------------------------------------------------------------------
+# MODULE 7 & 8 - Renewable Allocation + Transformer Protection (Rule Engine)
+# ------------------------------------------------------------------
+def allocation_decision(available_solar, factory_demand, transformer_load):
+    """Implements Rules 1-4 and 9-10."""
+    decision = {
+        "allocated_to_factory": 0,
+        "grid_used": 0,
+        "reserved_surplus": 0,
+        "transformer_status": "Normal",
+        "alerts": [],
+    }
+
+    # Rule 4 - Transformer protection overrides everything
+    if transformer_load > 90:
+        decision["transformer_status"] = "Overloaded"
+        decision["alerts"].append("Transformer Overloaded — Use Grid Only")
+        decision["grid_used"] = factory_demand
+        return decision
+
+    # Rule 2 / Rule 3
+    if available_solar >= factory_demand:
+        decision["allocated_to_factory"] = factory_demand
+        decision["reserved_surplus"] = available_solar - factory_demand
+    else:
+        decision["allocated_to_factory"] = available_solar
+        decision["grid_used"] = factory_demand - available_solar
+
+    # Rule 9
+    if available_solar == 0:
+        decision["alerts"].append("No Surplus Energy")
+
+    # Rule 10
+    if available_solar > 0:
+        decision["alerts"].append("Renewable Available — Prioritized over Grid")
+
+    return decision
+
+
+decision = allocation_decision(available_solar, latest_row["Factory_Demand"], latest_row["Transformer_Load"])
+print(decision)
+
+
+# %%
+# ------------------------------------------------------------------
+# MODULE 9 & 10 - Carbon Saving & Cost Saving
+# ------------------------------------------------------------------
+CO2_FACTOR_KG_PER_KWH = 0.82          # grid emission factor (adjust to TNPDCL grid mix if known)
+TARIFF_RS_PER_KWH = 8.5               # adjust to your actual industrial tariff
+
+
+def carbon_and_cost_savings(df):
+    df = df.copy()
+    df["Solar_Used_kWh"] = (df["Solar_Power"] - df["Export_Power"]).clip(lower=0) / 1000 * (5 / 60)  # 5-min interval
+    df["Carbon_Saved_kg"] = df["Solar_Used_kWh"] * CO2_FACTOR_KG_PER_KWH
+    df["Cost_Saved_Rs"] = df["Solar_Used_kWh"] * TARIFF_RS_PER_KWH
+
+    today = df["Timestamp"].dt.date.max()
+    this_month = df["Timestamp"].dt.to_period("M").max()
+    this_year = df["Timestamp"].dt.year.max()
+
+    summary = {
+        "carbon_today_kg": df[df["Timestamp"].dt.date == today]["Carbon_Saved_kg"].sum(),
+        "carbon_month_kg": df[df["Timestamp"].dt.to_period("M") == this_month]["Carbon_Saved_kg"].sum(),
+        "carbon_year_kg": df[df["Timestamp"].dt.year == this_year]["Carbon_Saved_kg"].sum(),
+        "cost_today_rs": df[df["Timestamp"].dt.date == today]["Cost_Saved_Rs"].sum(),
+        "cost_month_rs": df[df["Timestamp"].dt.to_period("M") == this_month]["Cost_Saved_Rs"].sum(),
+        "cost_year_rs": df[df["Timestamp"].dt.year == this_year]["Cost_Saved_Rs"].sum(),
+    }
+    return df, summary
+
+
+df_savings, savings_summary = carbon_and_cost_savings(df_feat)
+savings_summary
+
+
+# %%
+# ------------------------------------------------------------------
+# MODULE 11 - Energy Efficiency
+# ------------------------------------------------------------------
+def energy_efficiency(df):
+    used = df["Solar_Power"] - df["Export_Power"]
+    generated = df["Solar_Power"].replace(0, np.nan)
+    efficiency = (used / generated * 100).fillna(0).clip(0, 100)
+    return efficiency.mean()
+
+
+overall_efficiency = energy_efficiency(df_feat)
+print(f"Overall Energy Efficiency: {overall_efficiency:.2f}%")
+
+
+# %%
+# ------------------------------------------------------------------
+# MODULE 12 - Fault Detection (Isolation Forest + Rule Checks)
+# ------------------------------------------------------------------
+def rule_based_fault_checks(row):
+    """Rules 7 & 8 plus basic sanity checks."""
+    faults = []
+    if row["Solar_Voltage"] < 3 and row["Hour"] >= 7 and row["Hour"] <= 17:
+        faults.append("Sensor Fault — Voltage < 3V during daylight")
+    if row["Solar_Current"] == 0 and row["Solar_Voltage"] > 5:
+        faults.append("Check Sensor — Current reads 0 despite voltage present")
+    if row["Transformer_Load"] > 90:
+        faults.append("Transformer Overload")
+    return faults
+
+
+def ml_fault_detection(df):
+    feature_cols = ["Solar_Voltage", "Solar_Current", "Solar_Power", "Transformer_Load"]
+    model = IsolationForest(contamination=0.02, random_state=42)
+    model.fit(df[feature_cols])
+    df = df.copy()
+    df["anomaly"] = model.predict(df[feature_cols])  # -1 = anomaly, 1 = normal
+    return df, model
+
+
+df_faults, fault_model = ml_fault_detection(df_feat)
+anomaly_count = (df_faults["anomaly"] == -1).sum()
+print(f"Detected {anomaly_count} anomalous readings out of {len(df_faults)}")
+
+latest_rule_faults = rule_based_fault_checks(latest_row)
+print("Rule-based faults on latest reading:", latest_rule_faults or "None")
+
+
+# %%
+# ------------------------------------------------------------------
+# MODULE 14 (bonus) - Usage Pattern Clustering (KMeans)
+# ------------------------------------------------------------------
+def cluster_usage_patterns(df, n_clusters=3):
+    feature_cols = ["Solar_Power", "Home_Consumption", "Factory_Demand", "Transformer_Load"]
+    scaler = MinMaxScaler()
+    X_scaled = scaler.fit_transform(df[feature_cols])
+
+    model = KMeans(n_clusters=n_clusters, random_state=42, n_init=10)
+    clusters = model.fit_predict(X_scaled)
+    df = df.copy()
+    df["Usage_Cluster"] = clusters
+    return df, model, scaler
+
+
+df_clustered, cluster_model, cluster_scaler = cluster_usage_patterns(df_feat)
+df_clustered["Usage_Cluster"].value_counts()
+
+
+# %%
+# ------------------------------------------------------------------
+# MODULE 13 - Recommendation Engine (Rules 5, 6, 11, 12 + general logic)
+# ------------------------------------------------------------------
+def generate_recommendations(row, prev_day_carbon, today_carbon, prev_cost, today_cost,
+                              decision, weather=None):
+    recs = []
+
+    if decision["transformer_status"] == "Overloaded":
+        recs.append("Transformer Warning — Use Grid Only")
+    else:
+        if decision["reserved_surplus"] > 0:
+            recs.append("Store Energy — Surplus available for battery/export")
+        if decision["allocated_to_factory"] > 0:
+            recs.append("Allocate Renewable — Prioritizing solar to factory")
+        if decision["grid_used"] > 0:
+            recs.append("Use Grid — Renewable insufficient for current demand")
+
+    if weather and weather["cloud"] > 80:
+        recs.append("Cloud Incoming — Reduce future renewable allocation")
+
+    if row["Factory_Demand"] > row["Solar_Power"] * 1.5:
+        recs.append("Factory Demand High — Grid support required")
+
+    if compute_available_solar(row) > 0:
+        recs.append("Renewable Available — Grid Stable")
+    else:
+        recs.append("Low Solar Generation")
+
+    if today_carbon > prev_day_carbon:
+        recs.append("Excellent Performance — Carbon savings improved vs yesterday")
+
+    if today_cost > prev_cost:
+        recs.append("Continue Renewable Allocation — Cost savings increasing")
+
+    return recs
+
+
+# crude previous-day comparison using shifted daily aggregates
+daily = df_savings.groupby(df_savings["Timestamp"].dt.date).agg(
+    Carbon_Saved_kg=("Carbon_Saved_kg", "sum"), Cost_Saved_Rs=("Cost_Saved_Rs", "sum"))
+prev_day_carbon = daily["Carbon_Saved_kg"].iloc[-2] if len(daily) > 1 else 0
+today_carbon = daily["Carbon_Saved_kg"].iloc[-1]
+prev_day_cost = daily["Cost_Saved_Rs"].iloc[-2] if len(daily) > 1 else 0
+today_cost = daily["Cost_Saved_Rs"].iloc[-1]
+
+recommendations = generate_recommendations(
+    latest_row, prev_day_carbon, today_carbon, prev_day_cost, today_cost, decision, live_weather
+)
+print("Recommendations:")
+for r in recommendations:
+    print(" -", r)
+
+
+# %%
+# ------------------------------------------------------------------
+# MODULE 15 - Full Dashboard Payload (what Streamlit will consume)
+# ------------------------------------------------------------------
+def build_dashboard_payload():
+    payload = {
+        "timestamp": str(latest_row["Timestamp"]),
+        "current_solar_w": float(latest_row["Solar_Power"]),
+        "predicted_solar_w": solar_predictions,
+        "current_demand_w": float(latest_row["Factory_Demand"]),
+        "predicted_demand_w": float(predicted_demand),
+        "renewable_available_w": float(available_solar),
+        "transformer_load_pct": float(latest_row["Transformer_Load"]),
+        "transformer_status": decision["transformer_status"],
+        "grid_used_w": decision["grid_used"],
+        "allocated_to_factory_w": decision["allocated_to_factory"],
+        "reserved_surplus_w": decision["reserved_surplus"],
+        "weather": live_weather,
+        "carbon_saving": savings_summary,
+        "energy_efficiency_pct": float(overall_efficiency),
+        "recommendations": recommendations + decision["alerts"],
+        "rule_faults": latest_rule_faults,
+        "anomaly_count_recent": int(anomaly_count),
+    }
+    return payload
+
+
+dashboard_payload = build_dashboard_payload()
+import json
+print(json.dumps(dashboard_payload, indent=2, default=str))
+
+
+# %%
+# ------------------------------------------------------------------
+# MODULE 14 - Historical Graphs
+# ------------------------------------------------------------------
+def plot_history(df):
+    fig, axes = plt.subplots(2, 2, figsize=(14, 8))
+
+    daily_solar = df.groupby(df["Timestamp"].dt.date)["Solar_Power"].mean()
+    axes[0, 0].plot(daily_solar.index, daily_solar.values, marker="o")
+    axes[0, 0].set_title("Average Daily Solar Power (W)")
+    axes[0, 0].tick_params(axis='x', rotation=45)
+
+    daily_demand = df.groupby(df["Timestamp"].dt.date)["Factory_Demand"].mean()
+    axes[0, 1].plot(daily_demand.index, daily_demand.values, marker="o", color="orange")
+    axes[0, 1].set_title("Average Daily Factory Demand (W)")
+    axes[0, 1].tick_params(axis='x', rotation=45)
+
+    daily_export = df.groupby(df["Timestamp"].dt.date)["Export_Power"].sum()
+    axes[1, 0].bar(daily_export.index.astype(str), daily_export.values, color="green")
+    axes[1, 0].set_title("Total Daily Export Power (W)")
+    axes[1, 0].tick_params(axis='x', rotation=45)
+
+    daily_carbon = df_savings.groupby(df_savings["Timestamp"].dt.date)["Carbon_Saved_kg"].sum()
+    axes[1, 1].bar(daily_carbon.index.astype(str), daily_carbon.values, color="teal")
+    axes[1, 1].set_title("Total Daily Carbon Saved (kg)")
+    axes[1, 1].tick_params(axis='x', rotation=45)
+
+    plt.tight_layout()
+    plt.show()
+
+
+plot_history(df_feat)
+
+
+# %%
+# ------------------------------------------------------------------
+# CELL - Save Models (so the Streamlit app or VS Code project can load them)
+# ------------------------------------------------------------------
+import os
+os.makedirs("models", exist_ok=True)
+
+for label, model in solar_models.items():
+    joblib.dump(model, f"models/solar_model_{label}.joblib")
+
+joblib.dump(demand_model, "models/demand_model.joblib")
+joblib.dump(fault_model, "models/fault_model.joblib")
+joblib.dump(cluster_model, "models/cluster_model.joblib")
+joblib.dump(cluster_scaler, "models/cluster_scaler.joblib")
+
+print("All models saved to ./models/")
+
+
+# %%
+# ------------------------------------------------------------------
+# CELL - Run Streamlit inside Colab (optional, via pyngrok)
+# ------------------------------------------------------------------
+# 1. Upload streamlit_app.py to the Colab file browser (same folder as grid_data.db and models/)
+# 2. Get a free authtoken from https://dashboard.ngrok.com/get-started/your-authtoken
+# 3. Run the cell below
+
+# from pyngrok import ngrok
+# ngrok.set_auth_token("YOUR_NGROK_AUTHTOKEN")
+# public_url = ngrok.connect(8501)
+# print("Dashboard URL:", public_url)
+# !streamlit run streamlit_app.py &>/content/logs.txt &
